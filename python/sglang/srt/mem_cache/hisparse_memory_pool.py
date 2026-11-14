@@ -68,6 +68,14 @@ class HiSparseDSATokenToKVPool(DSATokenToKVPool):
             skip_topk_layers=skip_topk_layers,
         )
         self.bytes_per_token = self.kv_cache_dim * self.dtype.itemsize
+        # The MTP draft pool has no hisparse allocator, so nothing registers a
+        # mapping for it. An identity map keeps translate_loc_to_hisparse_device
+        # a no-op there (the draft KV lives in its own device pool). The target
+        # pool still gets the allocator's mapping through register_mapping().
+        n = self.size * host_to_device_ratio + self.page_size
+        identity = torch.arange(n + 1, dtype=torch.int64, device=self.device)
+        identity[-1] = -1
+        self.full_to_hisparse_device_index_mapping = identity
 
     def register_mapping(self, full_to_hisparse_device_index_mapping: torch.Tensor):
         self.full_to_hisparse_device_index_mapping = (

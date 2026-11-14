@@ -3680,6 +3680,14 @@ class Scheduler(
             # Reset batch_is_full so the scheduler can schedule more prefills.
             running_batch.batch_is_full = False
 
+        # Our fused host-batch decode wants the same prefill admission as HiSparse:
+        # leave batch_is_full cleared so pending prefill chunks keep getting scheduled.
+        if (
+            not self.enable_hisparse
+            and get_exec().kernel.dsa_decode_backend == "flashinfer_host_batch"
+        ):
+            running_batch.batch_is_full = False
+
         if (
             not self.enable_hisparse
             and last_batch
