@@ -56,5 +56,65 @@ class HostBatchDSATokenToKVPool(DSATokenToKVPool):
             rows * self.layer_num * self.kv_cache_dim * 2 / (1 << 20),
         )
 
+class TieredDSATokenToKVPool(HostBatchDSATokenToKVPool):
+    """KV pool whose first ``near_rows`` pages live in HBM and the rest in host DRAM."""
+
+    def _create_buffers(self):
+        from sglang.srt.mem_cache.vmm_tier import TieredArena, round_rows
+
+        tier_mb = int(os.environ.get("SGLANG_HOST_BATCH_TIER_MB", "0") or 0)
+        rows = round_rows(self.size + self.page_size)
+        row_bytes = self.kv_cache_dim * self.dtype.itemsize
+        near_rows = round_rows(max(tier_mb << 20, 0) // row_bytes)
+        near_rows = min(near_rows, rows)
+        if tier_mb <= 0 or near_rows == 0:
+            # Fall back to a pure-host pool: the boundary must go back to 0, or the
+            # kernel would treat the leading host pages as local HBM.
+            self.host_page_start = 0
+            self._arenas = []
+            return super()._create_buffers()
+        far_rows = rows - near_rows
+        device = self.device if isinstance(self.device, torch.device) else torch.device(self.device)
+        index = 0 if device.index is None else int(device.index)
+        self.host_page_start = near_rows
+        self._arenas = []
+        self.kv_buffer = []
+        for _ in range(self.layer_num):
+            arena = TieredArena(near_rows, far_rows, self.kv_cache_dim, self.store_dtype, index)
+            self._arenas.append(arena)
+            self.kv_buffer.append(arena.tensor())
+        logger.info(
+            "tiered KV pool: %d rows total, %d rows (%.1f GiB) in HBM, %d rows (%.1f GiB) in host",
+            rows, near_rows, near_rows * row_bytes / (1 << 30), far_rows,
+            far_rows * row_bytes / (1 << 30),
+        )
+
+    def demote_pages(self, locs: torch.Tensor, allocator) -> torch.Tensor:
+        """Copy pages in the HBM near range to host rows and return the new locs.
+
+        The caller writes the result back to its page table. Rows are only moved
+        when ``allocator`` can hand out host pages; otherwise nothing changes.
+        """
+        near = int(getattr(self, "host_page_start", 0) or 0)
+        if near <= 0 or locs.numel() == 0:
+            return locs
+        mask = locs < near
+        n = int(mask.sum())
+        if n == 0 or n % self.page_size:
+            return locs
+        new = allocator.alloc(n)
+        if new is None:
+            return locs
+        src = locs[mask]
+        for buf in self.kv_buffer:
+            buf[new] = buf[src]
+        out = locs.clone()
+        out[mask] = new.to(out.dtype)
+        allocator.release_near(src)
+        return out
+
     def _clear_buffers(self):
+        # A stale boundary outliving its buffers would mislabel host pages as HBM.
+        self.host_page_start = 0
+        self._arenas = []
         self.kv_buffer = []

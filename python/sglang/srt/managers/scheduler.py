@@ -428,6 +428,11 @@ _is_npu = is_npu()
 _is_hip = is_hip()
 
 
+def _STEP_TIMING_ON() -> bool:
+    """Diagnostic: per-step timing of run_batch vs process_batch_result."""
+    return os.environ.get("SGLANG_STEP_TIMING", "") == "1"
+
+
 class Scheduler(
     SchedulerDisaggregationDecodeMixin,
     SchedulerDisaggregationPrefillMixin,
@@ -1949,8 +1954,31 @@ class Scheduler(
 
             # Launch the current batch
             if batch:
+                if _STEP_TIMING_ON():
+                    import time as _t
+
+                    torch.cuda.synchronize()
+                    _t0 = _t.perf_counter()
                 result = self.run_batch(batch)
+                if _STEP_TIMING_ON():
+                    torch.cuda.synchronize()
+                    _t1 = _t.perf_counter()
                 self.process_batch_result(batch, result)
+                if _STEP_TIMING_ON():
+                    torch.cuda.synchronize()
+                    _t2 = _t.perf_counter()
+                    _ocl = getattr(batch, "out_cache_loc", None)
+                    print(
+                        "STEPTIME mode=%s bs=%d rows=%d run=%.1fms proc=%.1fms"
+                        % (
+                            batch.forward_mode.name,
+                            len(batch.reqs),
+                            -1 if _ocl is None else _ocl.numel(),
+                            (_t1 - _t0) * 1e3,
+                            (_t2 - _t1) * 1e3,
+                        ),
+                        flush=True,
+                    )
             else:
                 # When the server is idle, do self-check and re-init some states.
                 self._sched_idled = True

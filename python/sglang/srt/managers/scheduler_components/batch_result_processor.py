@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass
 from http import HTTPStatus
 from typing import (
@@ -254,6 +255,30 @@ class SchedulerBatchResultProcessor:
     ) -> None:
         output.consume(batch, cls._build_auxiliary_commits(batch, output_starts))
 
+    def _demote_prefill_pages(self, req) -> None:
+        """Move a finished prompt's KV from the HBM near range to host rows.
+
+        Same role as HiSparse's device-to-host backup: prefill reads KV locally,
+        decode reads it through the slot cache. Needs the tiered allocator
+        (SGLANG_HOST_BATCH_STAGE_PREFILL=1 with a tiered pool).
+        """
+        if os.environ.get("SGLANG_HOST_BATCH_STAGE_PREFILL", "0") != "1":
+            return
+        alloc = self.token_to_kv_pool_allocator
+        if not hasattr(alloc, "release_near"):
+            return
+        if getattr(req, "_host_stage_demoted", False):
+            return
+        n = len(req.origin_input_ids)
+        if n <= 0:
+            return
+        pool = alloc.get_kvcache()
+        row = self.req_to_token_pool.req_to_token[req.kv.req_pool_idx, :n]
+        new = pool.demote_pages(row, alloc)
+        if new is not row:
+            self.req_to_token_pool.req_to_token[req.kv.req_pool_idx, :n] = new
+        req._host_stage_demoted = True
+
     def process_batch_result_prefill(
         self,
         batch: ScheduleBatch,
@@ -343,6 +368,7 @@ class SchedulerBatchResultProcessor:
 
                 if req.inflight_middle_chunks <= 0:
                     req.time_stats.set_prefill_finished_time()
+                    self._demote_prefill_pages(req)
 
                     if sampling_mask_finish_reason is not None:
                         req.to_finish = sampling_mask_finish_reason

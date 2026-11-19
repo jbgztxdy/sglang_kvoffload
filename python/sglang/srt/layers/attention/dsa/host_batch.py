@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from typing import Dict, Optional, Tuple
 
 import torch
@@ -62,6 +63,14 @@ class HostBatchMLADecode:
     def __init__(self, workspace_bytes: int = 256 << 20) -> None:
         self.fetch_ctas = _env_int("SGLANG_HOST_BATCH_FETCH_CTAS", 24)
         self.cache_slots = _env_int("SGLANG_HOST_BATCH_CACHE_SLOTS", 64)
+        # Fixed pool count so the slot store is one allocation for the whole process:
+        # rows (= bs * draft tokens) changes every step, the pool budget must not.
+        try:
+            from sglang.srt.runtime_context import get_schedule
+
+            self.max_pools = int(get_schedule().max_running_requests or 64)
+        except Exception:
+            self.max_pools = _env_int("SGLANG_HOST_BATCH_MAX_POOLS", 64)
         self.item_entries = _env_int("SGLANG_HOST_BATCH_ITEM_ENTRIES", 64)
         # Prefill stages a chunk's unique pages; one whole context is the ceiling.
         self.staging_rows = _env_int("SGLANG_HOST_BATCH_STAGING_ROWS", 1 << 16)
@@ -85,6 +94,7 @@ class HostBatchMLADecode:
         sm_scale: float,
         device: torch.device,
         mode: str,
+        rows_per_pool: int = 1,
     ) -> Tuple[object, torch.Tensor]:
         _ensure_source_jit_paths()
         from flashinfer.mla import BatchMLAPagedAttentionWrapper
@@ -114,18 +124,32 @@ class HostBatchMLADecode:
             # overflow is read in place, so no cross-step LRU state is needed.
             wrapper.host_staging_rows = self.staging_rows
         else:
-            wrapper.host_staging_rows = rows * topk
+            # MTP verify gives rows = bs * draft_tokens, so rows*topk explodes
+            # (512x2048 = 1M staging entries vs a 256 MB workspace). Overflow is
+            # read in place, so capping is safe and keeps staging resident.
+            _stage_cap = _env_int("SGLANG_HOST_BATCH_STAGING_CAP", 0)
+            wrapper.host_staging_rows = (
+                min(rows * topk, _stage_cap) if _stage_cap > 0 else rows * topk
+            )
+            # One pool per request group (MTP rows of a request share their cache).
+            group = max(1, int(rows_per_pool))
+            starts = torch.arange(0, rows + 1, group, dtype=torch.int32)
+            if int(starts[-1]) != rows:
+                starts = torch.cat([starts, torch.tensor([rows], dtype=torch.int32)])
             wrapper.set_host_cache(
-                torch.arange(rows + 1, dtype=torch.int32), self.cache_slots
+                starts, self.cache_slots, max_pools=self.max_pools, layer_id=layer_id
             )
         logger.info(
-            "host-batch MLA: layer %d rows %d topk %d mode %s, fetch_ctas %d, slots %d",
+            "host-batch MLA: layer %d rows %d topk %d mode %s, fetch_ctas %d, "
+            "slots %d, rows_per_pool %d, staging %d",
             layer_id,
             rows,
             topk,
             mode,
             self.fetch_ctas,
             self.cache_slots if mode != "prefill" else 0,
+            group if mode != "prefill" else 0,
+            wrapper.host_staging_rows,
         )
         return wrapper, index_buf
 
@@ -140,6 +164,7 @@ class HostBatchMLADecode:
         host_page_start: int,
         out: Optional[torch.Tensor] = None,
         mode: str = "decode",
+        rows_per_pool: int = 1,
     ) -> torch.Tensor:
         """q_nope [rows, heads, 512], q_pe [rows, heads, 64], kv_cache [pages, 1, 576]."""
         rows, heads = q_nope.shape[0], q_nope.shape[1]
@@ -152,13 +177,24 @@ class HostBatchMLADecode:
                 f"({_KV_LORA_RANK} nope + {_QK_ROPE_DIM} rope), got "
                 f"{tuple(q_nope.shape)} / {tuple(q_pe.shape)}"
             )
-        key = (layer_id, rows, topk, round(float(sm_scale), 8), mode)
+        # MTP verify: let one cache pool serve a request's draft rows so their
+        # shared pages are fetched once. Default 0 keeps one pool per row.
+        _env_rpp = _env_int("SGLANG_HOST_BATCH_ROWS_PER_POOL", 0)
+        if _env_rpp > 0:
+            rows_per_pool = max(1, min(_env_rpp, rows))
+        key = (layer_id, rows, topk, round(float(sm_scale), 8), mode, rows_per_pool)
         entry = self._entries.get(key)
         if entry is None:
-            entry = self._build(layer_id, rows, topk, sm_scale, q_nope.device, mode)
+            entry = self._build(
+                layer_id, rows, topk, sm_scale, q_nope.device, mode, rows_per_pool
+            )
             self._entries[key] = entry
         wrapper, index_buf = entry
 
+        _stats = os.environ.get("SGLANG_HOST_BATCH_STATS", "") == "1"
+        if _stats:
+            torch.cuda.synchronize()
+            _t0 = time.perf_counter()
         index_buf.copy_(indices.reshape(-1))
         if out is None:
             out = torch.empty_like(q_nope)
@@ -170,4 +206,32 @@ class HostBatchMLADecode:
             out=out,
             host_page_start=host_page_start,
         )
+        if _stats:
+            torch.cuda.synchronize()
+            _ms = (time.perf_counter() - _t0) * 1e3
+            _uniq = int(torch.unique(indices).numel())
+            views = wrapper._host_cache_views()
+            if views is None:
+                print(
+                    "HBSTAT layer=%d rows=%d refs=%d uniq=%d cache=NONE run=%.2fms"
+                    % (layer_id, rows, indices.numel(), _uniq, _ms),
+                    flush=True,
+                )
+            else:
+                resident, _sp, _st, store = views
+                hp = int(store["host_pages"])
+                rel = indices.to(torch.int64).view(-1) - int(store["host_page_start"])
+                inside = (rel >= 0) & (rel < hp)
+                res = torch.full(rel.shape, -1, dtype=torch.int32, device=rel.device)
+                if inside.any():
+                    res[inside] = resident[rel[inside].clamp_(0, max(hp - 1, 0))]
+                hits = int((res >= 0).sum())
+                print(
+                    "HBSTAT layer=%d rows=%d refs=%d uniq=%d slots=%d hp=%d hps=%d "
+                    "hit=%d hitrate=%.1f%% run=%.2fms"
+                    % (layer_id, rows, indices.numel(), _uniq,
+                       int(store["slots"]), hp, int(store["host_page_start"]),
+                       hits, 100.0 * hits / max(1, indices.numel()), _ms),
+                    flush=True,
+                )
         return out

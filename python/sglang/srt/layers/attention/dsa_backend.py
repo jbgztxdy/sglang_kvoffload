@@ -71,6 +71,58 @@ from sglang.srt.layers.attention.dsa.kpool_plan import (
     KPoolWritePlan,
 )
 from sglang.srt.layers.attention.dsa.host_batch import HostBatchMLADecode
+
+
+def _host_batch_workspace_bytes() -> int:
+    """Workspace for the host-batch kernel (slot store + staging live here).
+
+    Default 256 MiB; MTP verify with 8 rows/request needs a slot store of
+    pools x slots x 1152 B, which overflows the default, so allow sizing it.
+    """
+    mb = os.environ.get("SGLANG_HOST_BATCH_WORKSPACE_MB", "")
+    return (int(mb) if mb else 256) << 20
+
+
+def _host_batch_extend_mode(forward_batch) -> str:
+    """The extend-side host-batch call serves both prefill chunks and MTP verify.
+
+    Verify rows are decode-shaped (one query per draft token), and only the
+    decode path in the wrapper keeps the cross-step page cache / per-request
+    pool, so route verify there. Env kill-switch keeps the old staging path.
+    """
+    if os.environ.get("SGLANG_HOST_BATCH_VERIFY_AS_DECODE", "1") not in ("0", "false", "False"):
+        mode = getattr(forward_batch, "forward_mode", None)
+        is_tv = getattr(mode, "is_target_verify", None)
+        try:
+            if is_tv is not None and is_tv():
+                return "decode"
+        except Exception:
+            pass
+    return "prefill"
+
+
+def _host_batch_rows_per_pool(forward_batch, num_draft_tokens: int) -> int:
+    """Cache-pool grouping for the host-batch kernel.
+
+    One pool per request under MTP verify so the draft rows of a request share
+    their host->HBM page cache (their top-k overlaps ~95%, so each page is
+    fetched once instead of once per row). Plain decode keeps one pool per row.
+    """
+    env = os.environ.get("SGLANG_HOST_BATCH_ROWS_PER_POOL", "")
+    if env:
+        return max(1, int(env))
+    mode = getattr(forward_batch, "forward_mode", None)
+    is_tv = getattr(mode, "is_target_verify", None)
+    try:
+        return int(num_draft_tokens) if (is_tv is not None and is_tv()) else 1
+    except Exception:
+        return 1
+
+
+
+
+
+
 from sglang.srt.layers.attention.dsa.utils import (
     can_dsa_prefill_cp_interleave,
     compute_dsa_seqlens,
@@ -369,7 +421,7 @@ class DeepseekSparseAttnBackend(
         self.dsa_decode_impl: _DSA_IMPL_T = get_exec().kernel.dsa_decode_backend
         # Fused host/peer-KV decode: dedup + LRU + remote fetch + attention in one launch.
         self.host_batch_decode = (
-            HostBatchMLADecode()
+            HostBatchMLADecode(workspace_bytes=_host_batch_workspace_bytes())
             if "flashinfer_host_batch"
             in (self.dsa_decode_impl, self.dsa_prefill_impl)
             else None
@@ -1860,6 +1912,68 @@ class DeepseekSparseAttnBackend(
 
         self.forward_metadata = metadata
 
+    def _hisparse_verify_table(
+        self, topk_indices, forward_batch, layer, reqs, rows, per
+    ):
+        """Per-draft-step host swap for target-verify.
+
+        Verify rows = reqs x draft_tokens, but the HiSparse window/LRU state is
+        per request. Run the single-step kernel once per draft step so the
+        request window is shared across steps (a page fetched for one step is a
+        hit for the next) and no extra workspace is needed.
+
+        The fused top-k ids are pool-global page ids; the kernel indexes the
+        host table by position inside the request, so translate them here. Ids
+        outside the request (the draft positions being computed right now) have
+        no host copy yet: they keep their device row instead.
+        """
+        coord = self.hisparse_coordinator
+        # Tokens committed by earlier verify steps only live in device rows; the
+        # swap reads the host pool, so refresh the recent window before it.
+        coord.backup_recent_pages(forward_batch.req_pool_indices, forward_batch.seq_lens, per)
+        topk = topk_indices.view(reqs, per, -1)
+
+        # Page ids are handed out from a free list, so a request's pages are not
+        # contiguous: look each id up in the request's own page table instead of
+        # subtracting a base.
+        sorted_pages, sorted_order = [], []
+        for i in range(reqs):
+            rid = int(forward_batch.req_pool_indices[i])
+            seq_i = int(forward_batch.seq_lens[i])
+            pages = self.req_to_token_pool.req_to_token[rid, :seq_i]
+            order = torch.argsort(pages)
+            sorted_pages.append(pages[order])
+            sorted_order.append(order)
+
+        pos_all = torch.zeros_like(topk, dtype=torch.int64)
+        hit_all = torch.zeros_like(topk, dtype=torch.bool)
+        for i in range(reqs):
+            sp, order = sorted_pages[i], sorted_order[i]
+            ids_i = topk[i].to(torch.int64)
+            idx = torch.searchsorted(sp, ids_i)
+            idx_c = idx.clamp(max=max(0, sp.numel() - 1))
+            hit = (idx < sp.numel()) & (sp[idx_c] == ids_i)
+            pos_all[i] = torch.where(hit, order[idx_c], torch.zeros_like(idx))
+            hit_all[i] = hit
+        tables = []
+        for step in range(per):
+            ids = topk[:, step, :]
+            bad = ~hit_all[:, step, :]
+            safe = pos_all[:, step, :].to(torch.int32)
+            locs = coord._run_swap_in_kernel(
+                forward_batch.req_pool_indices,
+                forward_batch.seq_lens,
+                safe,
+                layer.layer_id,
+            ).clone()
+            if bool(bad.any()):
+                dev = self.token_to_kv_pool.translate_loc_to_hisparse_device(
+                    ids
+                ).to(torch.int32)
+                locs = torch.where(bad, dev, locs)
+            tables.append(locs)
+        return torch.stack(tables, dim=1).reshape(rows, -1).to(torch.int32)
+
     def forward_extend(
         self,
         q: torch.Tensor,
@@ -1881,6 +1995,8 @@ class DeepseekSparseAttnBackend(
         causal = not layer.is_cross_attention
         metadata = self.forward_metadata
         assert causal, "DSA is causal only"
+        if os.environ.get("SGLANG_DSA_TRACE", "") == "1":
+            print("DSATRACE %s mode=%s rows=%s reqs=%s" % ("extend", getattr(forward_batch.forward_mode, "name", "?"), tuple(q.shape[:1]), -1 if getattr(forward_batch, "req_pool_indices", None) is None else int(forward_batch.req_pool_indices.size(0))), flush=True)
 
         dsa_impl = (
             self.dsa_decode_impl
@@ -2019,17 +2135,39 @@ class DeepseekSparseAttnBackend(
 
         # todo hisparse: to cover more backends
         if self.hisparse_coordinator is not None:
-            # flash_mla_sparse_fwd / tilelang require int32 page indices.
-            page_table_1 = self.token_to_kv_pool.translate_loc_to_hisparse_device(
-                page_table_1
-            ).to(torch.int32)
+            _rows = q_nope.shape[0]
+            _reqs = int(forward_batch.req_pool_indices.size(0))
+            _per = _rows // max(1, _reqs)
+            if (
+                forward_batch.forward_mode.is_target_verify()
+                and topk_indices is not None
+                and _reqs > 0
+                and _rows % _reqs == 0
+                and 1 < _per <= 8
+            ):
+                page_table_1 = self._hisparse_verify_table(
+                    topk_indices, forward_batch, layer, _reqs, _rows, _per
+                )
+            else:
+                # flash_mla_sparse_fwd / tilelang require int32 page indices.
+                page_table_1 = self.token_to_kv_pool.translate_loc_to_hisparse_device(
+                    page_table_1
+                ).to(torch.int32)
 
         if dsa_impl == "flashinfer_host_batch":
-            # Route by row count: long prompt chunks keep the tuned prefill kernel,
-            # small multi-token extends (MTP verify) use the fused host-batch kernel.
-            row_limit = int(os.environ.get("SGLANG_HOST_BATCH_PREFILL_MAX_ROWS", "0") or 0)
-            if row_limit and q_nope.shape[0] > row_limit:
-                dsa_impl = "flashmla_sparse"
+            # Verify is decode-shaped (one query per draft token) and uses the fused
+            # host-batch kernel; every other batch on this path is a prefill chunk and
+            # goes to the tuned flashmla kernel. Row count cannot separate them:
+            # chunked prefill emits small chunks that look just like a verify batch.
+            # SGLANG_HOST_BATCH_VERIFY_AS_DECODE=0 restores the old row-count routing.
+            _vad = os.environ.get("SGLANG_HOST_BATCH_VERIFY_AS_DECODE", "1")
+            if _vad not in ("0", "false", "False"):
+                if not forward_batch.forward_mode.is_target_verify():
+                    dsa_impl = "flashmla_sparse"
+            else:
+                row_limit = int(os.environ.get("SGLANG_HOST_BATCH_PREFILL_MAX_ROWS", "0") or 0)
+                if row_limit and q_nope.shape[0] > row_limit:
+                    dsa_impl = "flashmla_sparse"
         if dsa_impl == "flashinfer_host_batch":
             if self.host_batch_decode is None:
                 raise RuntimeError(
@@ -2051,7 +2189,16 @@ class DeepseekSparseAttnBackend(
                 host_page_start=_host_page_start(
                     self.token_to_kv_pool, kv_cache.shape[0]
                 ),
-                mode="prefill",
+                # Target verify is one query row per draft token, i.e. a decode
+                # with 8 rows per request. The decode path keeps a cross-step
+                # page cache and lets a request's rows share one pool, so the
+                # ~95% shared top-k pages are fetched once instead of eight
+                # times. The staging path used for real prefill chunks has no
+                # such reuse and costs ~5x more for this shape.
+                mode=_host_batch_extend_mode(forward_batch),
+                rows_per_pool=_host_batch_rows_per_pool(
+                    forward_batch, self.speculative_num_draft_tokens
+                ),
             )
         if dsa_impl == "tilelang":
             if q_rope is not None:
@@ -2254,6 +2401,8 @@ class DeepseekSparseAttnBackend(
         causal = not layer.is_cross_attention
         metadata = self.forward_metadata
         assert causal, "DSA is causal only"
+        if os.environ.get("SGLANG_DSA_TRACE", "") == "1":
+            print("DSATRACE %s mode=%s rows=%s reqs=%s" % ("decode", getattr(forward_batch.forward_mode, "name", "?"), tuple(q.shape[:1]), -1 if getattr(forward_batch, "req_pool_indices", None) is None else int(forward_batch.req_pool_indices.size(0))), flush=True)
 
         dsa_impl = self._resolve_kpool_tail_backend(topk_indices, self.dsa_decode_impl)
         self._check_kpool_tail_backend(topk_indices, dsa_impl, "decode")
@@ -2363,6 +2512,9 @@ class DeepseekSparseAttnBackend(
                 indices=page_table_1,
                 layer_id=layer.layer_id,
                 sm_scale=layer.scaling,
+                rows_per_pool=_host_batch_rows_per_pool(
+                    forward_batch, self.speculative_num_draft_tokens
+                ),
                 # The pool reports its tier boundary; an HBM-only pool has no
                 # attribute, so every page is read in place. Hybrid pools keep
                 # the DSA pool one level down.

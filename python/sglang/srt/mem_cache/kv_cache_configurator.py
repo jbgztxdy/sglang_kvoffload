@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import gc
 import logging
+import os
 import math
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Optional
@@ -60,6 +61,7 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseDSATokenToKVPool
 from sglang.srt.mem_cache.host_batch_pool import (
     HostBatchDSATokenToKVPool,
+    TieredDSATokenToKVPool,
     host_kv_enabled,
 )
 from sglang.srt.mem_cache.memory_pool import (
@@ -1643,7 +1645,11 @@ class KVCacheConfigurator:
         ):
             # Fused host-batch decode: KV lives in pinned host DRAM and the
             # kernel's own cache slots are the device tier.
-            PoolCls = HostBatchDSATokenToKVPool
+            PoolCls = (
+                TieredDSATokenToKVPool
+                if int(os.environ.get("SGLANG_HOST_BATCH_TIER_MB", "0") or 0) > 0
+                else HostBatchDSATokenToKVPool
+            )
         elif dsa_cp_layer_shard_rank is not None:
             # DSA cache layer split: shard KV/indexer layers across CP ranks.
             from sglang.srt.mem_cache.dsa_cache_layer_split import (
@@ -2132,15 +2138,36 @@ class KVCacheConfigurator:
                             need_sort=need_sort,
                         )
                     else:
-                        token_to_kv_pool_allocator = PagedTokenToKVPoolAllocator(
-                            sizes.max_total_num_tokens * get_parallel().attn_dcp_size,
-                            page_size=get_schedule().page_size
-                            * get_parallel().attn_dcp_size,
-                            dtype=self.kv_cache_dtype,
-                            device=self.device,
-                            kvcache=token_to_kv_pool,
-                            need_sort=need_sort,
-                        )
+                        _near_rows = int(getattr(token_to_kv_pool, "host_page_start", 0) or 0)
+                        if _near_rows and os.environ.get(
+                            "SGLANG_HOST_BATCH_STAGE_PREFILL", "0"
+                        ) == "1":
+                            from sglang.srt.mem_cache.allocator.tiered import (
+                                TieredPageAllocator,
+                            )
+
+                            token_to_kv_pool_allocator = TieredPageAllocator(
+                                sizes.max_total_num_tokens
+                                * get_parallel().attn_dcp_size,
+                                page_size=get_schedule().page_size
+                                * get_parallel().attn_dcp_size,
+                                dtype=self.kv_cache_dtype,
+                                device=self.device,
+                                kvcache=token_to_kv_pool,
+                                need_sort=need_sort,
+                                near_rows=_near_rows,
+                            )
+                        else:
+                            token_to_kv_pool_allocator = PagedTokenToKVPoolAllocator(
+                                sizes.max_total_num_tokens
+                                * get_parallel().attn_dcp_size,
+                                page_size=get_schedule().page_size
+                                * get_parallel().attn_dcp_size,
+                                dtype=self.kv_cache_dtype,
+                                device=self.device,
+                                kvcache=token_to_kv_pool,
+                                need_sort=need_sort,
+                            )
 
             if get_memory().enable_hisparse and is_dsv4_model:
                 assert self.is_hybrid_swa, "DeepSeek V4 HiSparse requires SWA mode."

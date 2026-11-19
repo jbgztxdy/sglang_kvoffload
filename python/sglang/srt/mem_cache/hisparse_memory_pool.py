@@ -1,6 +1,7 @@
 # mapping on device memory, host memory and memory allocator
 
 import logging
+import os
 from typing import Optional
 
 import torch
@@ -83,7 +84,14 @@ class HiSparseDSATokenToKVPool(DSATokenToKVPool):
         )
 
     def translate_loc_to_hisparse_device(self, compressed_indices: torch.Tensor):
-        return self.full_to_hisparse_device_index_mapping[compressed_indices]
+        out = self.full_to_hisparse_device_index_mapping[compressed_indices]
+        if os.environ.get("SGLANG_HISPARSE_TRACE", "") == "1":
+            print(
+                "HSTRANS n=%d zero=%d neg=%d"
+                % (out.numel(), int((out == 0).sum()), int((out < 0).sum())),
+                flush=True,
+            )
+        return out
 
     def _translate_loc_to_hisparse_device(self, compressed_indices: torch.Tensor):
         return self.full_to_hisparse_device_index_mapping[compressed_indices]

@@ -1,6 +1,7 @@
 # to be combined with the sparse coordinator class and sparse algorithm family
 
 import logging
+import os
 from typing import Dict, List, NamedTuple, Optional, Tuple, Union
 
 import torch
@@ -934,6 +935,53 @@ class HiSparseCoordinator:
         self.lru_slots[:, req.kv.req_pool_idx, :].copy_(self._lru_init)
         self._skip_first_backup[req.kv.req_pool_idx] = False
 
+    def backup_recent_pages(
+        self, req_pool_indices, seq_lens, n_back: int
+    ) -> None:
+        """Copy the last ``n_back`` committed tokens of each request to host.
+
+        Verify (MTP) writes each draft token into its own device row; the decode
+        path's eager backup only handles a single reserved slot, so nothing put
+        those rows into the host pool. Swap-in for the next step reads the host
+        copy, so back up the tokens this step may select.
+        """
+        idx_cpu = req_pool_indices.tolist()
+        lens = seq_lens.tolist()
+        for i, req_idx in enumerate(idx_cpu):
+            seq = int(lens[i])
+            # Host watermark: everything below it is already in the host pool
+            # (prompt staged, earlier accepted tokens backed up). Only the newly
+            # committed positions need a copy.
+            start = int(self.req_to_host_pool_allocated_len[req_idx])
+            n = seq - start
+            if n <= 0:
+                continue
+            dev = self.mem_pool_device.translate_loc_to_hisparse_device(
+                self.req_to_token_pool.req_to_token[req_idx, start:start + n]
+            ).to(torch.int64)
+            host = self.mem_pool_host.alloc_paged_token_slots(
+                self.req_to_host_pool,
+                self.req_to_host_pool_allocated_len,
+                req_idx,
+                start,
+                n,
+            )
+            self.mem_pool_host.backup_from_device_all_layer(
+                self.mem_pool_device, host, dev, io_backend="kernel"
+            )
+            if (
+                os.environ.get("SGLANG_HISPARSE_STATS", "") == "1"
+                and i == 0
+            ):
+                a = self.mem_pool_device.kv_buffer[0][dev].float().cpu()
+                b = self.mem_pool_host.kv_buffer[0][host.cpu()].float()
+                d = float((a - b).abs().max())
+                print(
+                    "HSBAK req=%d pos=[%d,%d) maxdiff=%.6g dev0=%s host0=%s"
+                    % (req_idx, start, start + n, d, int(dev[0]), int(host[0])),
+                    flush=True,
+                )
+
     def _run_swap_in_kernel(
         self,
         req_pool_indices: torch.Tensor,
@@ -948,6 +996,9 @@ class HiSparseCoordinator:
         miss plan into self._miss_{src,dst,count} for the skip layers to replay.
         """
         num_reqs = req_pool_indices.size(0)
+        # The kernel skips every row with bid >= num_real_reqs[0]; upstream never
+        # writes this tensor, so the swap was a no-op (table filled with -1).
+        self.num_real_reqs.fill_(num_reqs)
         top_k_indices = self.top_k_device_locs_buffer[:num_reqs]
 
         swap_in_fn = (
@@ -984,6 +1035,17 @@ class HiSparseCoordinator:
             skip_io=self.skip_io,
             **plan,
         )
+        if os.environ.get("SGLANG_HISPARSE_STATS", "") == "1":
+            print(
+                "HSOUT neg=%d n=%d real=%d reqs=%d"
+                % (
+                    int((top_k_indices < 0).sum()),
+                    top_k_indices.numel(),
+                    int(self.num_real_reqs.item()),
+                    num_reqs,
+                ),
+                flush=True,
+            )
         return top_k_indices
 
     def _run_copy_only_kernel(self, num_reqs: int, skip_layer: int) -> None:
@@ -1015,11 +1077,37 @@ class HiSparseCoordinator:
         plan) and prefetch their skip layers' copies; skip layers just wait.
         """
         if not self.enable_prefetch:
-            return self._run_swap_in_kernel(
+            _st = os.environ.get("SGLANG_HISPARSE_STATS", "") == "1"
+            if _st:
+                import time as _t
+
+                torch.cuda.synchronize()
+                _t0 = _t.perf_counter()
+            _locs = self._run_swap_in_kernel(
                 req_pool_indices, compressed_seq_lens, top_k_result, layer_id
             )
+            if _st:
+                torch.cuda.synchronize()
+                _ms = (_t.perf_counter() - _t0) * 1e3
+                print(
+                    "HSSTAT layer=%d reqs=%d topk=%d swap=%.2fms"
+                    % (layer_id, req_pool_indices.size(0), top_k_result.shape[-1], _ms),
+                    flush=True,
+                )
+            return _locs
 
         num_reqs = req_pool_indices.size(0)
+        if os.environ.get("SGLANG_HISPARSE_STATS", "") == "1":
+            print(
+                "HSSTAT0 layer=%d reqs=%d topk_shape=%s index_rows=%d"
+                % (
+                    layer_id,
+                    num_reqs,
+                    tuple(top_k_result.shape),
+                    top_k_result.numel() // max(1, top_k_result.shape[-1]),
+                ),
+                flush=True,
+            )
         if self._is_shared_index_layer[layer_id]:
             # Skip layer: wait for its prefetched copy; the anchor's slot table
             # applies (shared index + lockstep buffers).
@@ -1030,6 +1118,12 @@ class HiSparseCoordinator:
         # Anchor: swap in synchronously (recording the plan), then prefetch the
         # skip layers' copies on the side stream.
         group = self._prefetch_groups.get(layer_id)
+        _st = os.environ.get("SGLANG_HISPARSE_STATS", "") == "1"
+        if _st:
+            import time as _t
+
+            torch.cuda.synchronize()
+            _t0 = _t.perf_counter()
         anchor_locs = self._run_swap_in_kernel(
             req_pool_indices,
             compressed_seq_lens,
@@ -1037,6 +1131,14 @@ class HiSparseCoordinator:
             layer_id,
             record_plan=group is not None,
         )
+        if _st:
+            torch.cuda.synchronize()
+            print(
+                "HSSTAT2 layer=%d reqs=%d topk=%d swap=%.2fms"
+                % (layer_id, req_pool_indices.size(0), top_k_result.shape[-1],
+                   (_t.perf_counter() - _t0) * 1e3),
+                flush=True,
+            )
         if group:
             # Fork: the prefetch stream must observe the anchor's plan (produced
             # on the current stream) before replaying it.

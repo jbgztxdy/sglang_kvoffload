@@ -1,3 +1,4 @@
+import os
 import contextlib
 import logging
 import time
@@ -232,6 +233,9 @@ def _qsa_index_share_requested(hf_config) -> bool:
             getattr(hf_config, "index_share_for_mtp_iteration", False),
         )
     )
+
+
+from sglang.srt.speculative.oracle_draft import ORACLE, SHIFT, key_of
 
 
 class EagleDraftWorker(EagleDraftWorkerBase):
@@ -749,9 +753,14 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     # `draft_forward` only does sample in this case.
                     self.draft_attn_backend.init_forward_metadata(forward_batch)
                     forward_batch.mark_forward_metadata_ready()
-                parent_list, top_scores_index, draft_tokens, draft_probs = (
-                    self.draft_forward(forward_batch)
-                )
+                if ORACLE:
+                    parent_list, top_scores_index, draft_tokens, draft_probs = (
+                        self._oracle_chain(batch)
+                    )
+                else:
+                    parent_list, top_scores_index, draft_tokens, draft_probs = (
+                        self.draft_forward(forward_batch)
+                    )
 
         verify_input = build_eagle_verify_input(
             batch,
@@ -767,6 +776,12 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             tree_mask_mode=self.tree_mask_mode,
             device=self.device,
         )
+        if ORACLE and os.environ.get("SGLANG_ORACLE_DEBUG"):
+            print(
+                "ORACLE vd", verify_input.draft_token[:2].tolist(),
+                "pos", verify_input.positions.reshape(-1)[:16].tolist(),
+                flush=True,
+            )
         if with_topology:
             # PP+spec relays the tree so every stage rebuilds the same verify
             # input; the mask build needs the topology this one was built from.
@@ -947,6 +962,85 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
         return parent_list, top_scores_index, draft_tokens, draft_probs
 
+    def _oracle_chain(self, batch: ScheduleBatch):
+        """Replay precomputed greedy tokens as the draft chain (topk=1 only)."""
+        assert self.topk == 1, "oracle mode requires --speculative-eagle-topk 1"
+        k = self.speculative_num_steps
+        bs = batch.seq_lens.shape[0]
+        if batch.forward_mode.is_idle():
+            toks = torch.zeros((bs, k), dtype=torch.long, device=self.device)
+            bonus = [0] * bs
+        else:
+            rows = []
+            _drift = []
+            bonus = []
+            for req in batch.reqs:
+                key = getattr(req, "_oracle_key", None)
+                if key is None:
+                    key = key_of(req.origin_input_ids)
+                    req._oracle_key = key
+                seq = ORACLE.get(key)
+                if seq is None:
+                    if not getattr(self, "_oracle_missed", None):
+                        self._oracle_missed = True
+                        if not hasattr(self, "_oracle_miss_logged"):
+                            self._oracle_miss_logged = 0
+                        if self._oracle_miss_logged < 3:
+                            self._oracle_miss_logged += 1
+                            print(
+                                f"ORACLE MISS key={key} n_ids={len(req.origin_input_ids)} "
+                                f"head={list(req.origin_input_ids)[:3]} file_keys={len(ORACLE)}",
+                                flush=True,
+                            )
+                    seq = []
+                n = len(req.output_ids) + SHIFT
+                if (
+                    os.environ.get("SGLANG_ORACLE_DEBUG")
+                    and n >= 1
+                    and n - 1 < len(seq)
+                    and seq[n - 1] != int(req.output_ids[-1])
+                ):
+                    _drift.append((n, int(seq[n - 1]), int(req.output_ids[-1])))
+                chunk = seq[n : n + k]
+                if len(chunk) < k:
+                    if chunk:
+                        fill = chunk[-1]
+                    elif 0 <= n - 1 < len(seq):
+                        fill = seq[n - 1]
+                    else:
+                        fill = 0
+                    chunk = chunk + [fill] * (k - len(chunk))
+                rows.append(chunk)
+                bonus.append(int(seq[n + k]) if n + k < len(seq) else int(chunk[-1]))
+            toks = torch.tensor(rows, dtype=torch.long, device=self.device)
+        if os.environ.get("SGLANG_ORACLE_DEBUG"):
+            if not batch.forward_mode.is_idle() and _drift:
+                print(
+                    f"ORACLE drift n_bad={len(_drift)}/{bs} head={_drift[:3]}",
+                    flush=True,
+                )
+            ns = [len(r.output_ids) for r in batch.reqs] if not batch.forward_mode.is_idle() else []
+            print(f"ORACLE step bs={bs} emitted0={ns[0] if ns else -1} emitted_all={ns}", flush=True)
+        ocl = getattr(batch, "out_cache_loc", None)
+        if ocl is not None and ocl.numel():
+            ocl.clamp_(min=0)
+        bi = batch.spec_info
+        if bi is not None and not batch.forward_mode.is_idle():
+            bt = torch.tensor(
+                [int(r.output_ids[-1]) if len(r.output_ids) else 0 for r in batch.reqs],
+                dtype=torch.long,
+                device=self.device,
+            )
+            if os.environ.get("SGLANG_ORACLE_DEBUG"):
+                print(f"ORACLE root head={bt[:4].tolist()}", flush=True)
+            bi.bonus_tokens = bt
+        return (
+            self._topk1_parents_prealloc[:bs],
+            self._topk1_score_indices_prealloc[:bs],
+            toks,
+            None,
+        )
+
     def _draft_forward_idle(
         self, forward_batch: ForwardBatch, spec_info: EagleDraftInput
     ):
@@ -1125,6 +1219,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         self, batch: ScheduleBatch, batch_result: GenerationBatchResult
     ):
         # Batch 2: Draft extend
+        if ORACLE and os.environ.get("SGLANG_ORACLE_DEBUG"):
+            print("ORACLE acc", batch_result.accept_lens[:4].tolist(), flush=True)
         draft_extend_input = EagleDraftExtendInput(
             hidden_states=batch_result.logits_output.hidden_states,
             # accept_lens includes the bonus token; correct drafts exclude it.
