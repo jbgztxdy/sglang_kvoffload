@@ -76,17 +76,23 @@ class TieredDSATokenToKVPool(HostBatchDSATokenToKVPool):
         far_rows = rows - near_rows
         device = self.device if isinstance(self.device, torch.device) else torch.device(self.device)
         index = 0 if device.index is None else int(device.index)
+        peer_gpu = os.environ.get("SGLANG_HOST_BATCH_PEER_GPU")
+        peer_gpu = int(peer_gpu) if peer_gpu is not None else None
         self.host_page_start = near_rows
         self._arenas = []
         self.kv_buffer = []
         for _ in range(self.layer_num):
-            arena = TieredArena(near_rows, far_rows, self.kv_cache_dim, self.store_dtype, index)
+            arena = TieredArena(
+                near_rows, far_rows, self.kv_cache_dim, self.store_dtype, index,
+                peer_gpu=peer_gpu,
+            )
             self._arenas.append(arena)
             self.kv_buffer.append(arena.tensor())
         logger.info(
-            "tiered KV pool: %d rows total, %d rows (%.1f GiB) in HBM, %d rows (%.1f GiB) in host",
+            "tiered KV pool: %d rows total, %d rows (%.1f GiB) in HBM, %d rows (%.1f GiB) in %s",
             rows, near_rows, near_rows * row_bytes / (1 << 30), far_rows,
             far_rows * row_bytes / (1 << 30),
+            "host" if peer_gpu is None else f"cuda:{peer_gpu}",
         )
 
     def demote_pages(self, locs: torch.Tensor, allocator) -> torch.Tensor:
@@ -108,6 +114,12 @@ class TieredDSATokenToKVPool(HostBatchDSATokenToKVPool):
         src = locs[mask]
         for buf in self.kv_buffer:
             buf[new] = buf[src]
+        if os.environ.get("SGLANG_HOST_BATCH_POOLED") == "1":
+            # Index keys are stored by physical page, just like the KV rows.
+            stride = self.page_size
+            self.index_key_cache.move(
+                (new[::stride] // stride).long(), (src[::stride] // stride).long()
+            )
         out = locs.clone()
         out[mask] = new.to(out.dtype)
         allocator.release_near(src)

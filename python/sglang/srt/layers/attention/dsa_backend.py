@@ -421,7 +421,14 @@ class DeepseekSparseAttnBackend(
         self.dsa_decode_impl: _DSA_IMPL_T = get_exec().kernel.dsa_decode_backend
         # Fused host/peer-KV decode: dedup + LRU + remote fetch + attention in one launch.
         self.host_batch_decode = (
-            HostBatchMLADecode(workspace_bytes=_host_batch_workspace_bytes())
+            HostBatchMLADecode(
+                workspace_bytes=_host_batch_workspace_bytes(),
+                pooled=(
+                    os.environ.get("SGLANG_HOST_BATCH_POOLED") == "1"
+                    and self.dsa_decode_impl == "flashinfer_host_batch"
+                    and not model_runner.is_draft_worker
+                ),
+            )
             if "flashinfer_host_batch"
             in (self.dsa_decode_impl, self.dsa_prefill_impl)
             else None
@@ -903,6 +910,12 @@ class DeepseekSparseAttnBackend(
         """Init the metadata for a forward pass."""
         batch_size = forward_batch.batch_size
         device = forward_batch.seq_lens.device
+        if self.host_batch_decode is not None and self.host_batch_decode.pooled:
+            mode = forward_batch.forward_mode
+            self.host_batch_decode.begin_forward(
+                forward_batch.out_cache_loc,
+                prefill=not (mode.is_decode_or_idle() or mode.is_target_verify()),
+            )
 
         if forward_batch.forward_mode.is_target_verify():
             draft_token_num = self.speculative_num_draft_tokens
@@ -3936,7 +3949,21 @@ class DeepseekSparseAttnBackend(
             self.hisparse_coordinator is not None
             and forward_batch.forward_mode.is_decode_or_idle()
         )
+        pooled_select = None
+        host = self.host_batch_decode
+        mode = forward_batch.forward_mode
+        if host is not None and host.pooled and (mode.is_decode() or mode.is_target_verify()):
+            from functools import partial
+
+            if force_unfused or self.hisparse_coordinator is not None:
+                raise RuntimeError("pooled DSA requires fused paged Top-K without HiSparse")
+            pooled_select = partial(
+                host.select, layer_id,
+                _host_batch_rows_per_pool(forward_batch, self.speculative_num_draft_tokens),
+                self.token_to_kv_pool, _host_page_start(self.token_to_kv_pool, 0),
+            )
         return DSAIndexerMetadata(
+            pooled_select=pooled_select,
             attn_metadata=self.forward_metadata,
             topk_transform_method=self.get_topk_transform_method(
                 forward_batch.forward_mode

@@ -60,7 +60,11 @@ def _env_int(name: str, default: int) -> int:
 class HostBatchMLADecode:
     """One wrapper per (layer, rows, topk); the kernel keeps LRU state across calls."""
 
-    def __init__(self, workspace_bytes: int = 256 << 20) -> None:
+    def __init__(self, workspace_bytes: int = 256 << 20, *, pooled=False) -> None:
+        self.pooled = pooled
+        self._pending = {}
+        self._pooled_entries = {}
+        self._fallback_shape = None
         self.fetch_ctas = _env_int("SGLANG_HOST_BATCH_FETCH_CTAS", 24)
         self.cache_slots = _env_int("SGLANG_HOST_BATCH_CACHE_SLOTS", 64)
         # Fixed pool count so the slot store is one allocation for the whole process:
@@ -71,6 +75,12 @@ class HostBatchMLADecode:
             self.max_pools = int(get_schedule().max_running_requests or 64)
         except Exception:
             self.max_pools = _env_int("SGLANG_HOST_BATCH_MAX_POOLS", 64)
+        if pooled:
+            from .pooled_topk import configure
+
+            self.cache_slots = _env_int("SGLANG_HOST_BATCH_CACHE_SLOTS", 16384)
+            self.fetch_ctas = 16
+            configure(self.max_pools, self.cache_slots)
         self.item_entries = _env_int("SGLANG_HOST_BATCH_ITEM_ENTRIES", 64)
         # Prefill stages a chunk's unique pages; one whole context is the ceiling.
         self.staging_rows = _env_int("SGLANG_HOST_BATCH_STAGING_ROWS", 1 << 16)
@@ -136,6 +146,9 @@ class HostBatchMLADecode:
             starts = torch.arange(0, rows + 1, group, dtype=torch.int32)
             if int(starts[-1]) != rows:
                 starts = torch.cat([starts, torch.tensor([rows], dtype=torch.int32)])
+            if self.pooled:
+                wrapper.host_cache_only = True
+                wrapper.host_staging_rows = 0
             wrapper.set_host_cache(
                 starts, self.cache_slots, max_pools=self.max_pools, layer_id=layer_id
             )
@@ -152,6 +165,67 @@ class HostBatchMLADecode:
             wrapper.host_staging_rows,
         )
         return wrapper, index_buf
+
+    def _eligible(self, rows, width):
+        return (
+            self.pooled
+            and rows == self.max_pools * width
+            and (rows in (64, 128) or 132 <= rows <= 1024)
+        )
+
+    def begin_forward(self, locations, *, prefill):
+        if self._pending:
+            raise RuntimeError("unconsumed pooled DSA Top-K result")
+        # A new prompt may reuse physical pages after demotion. Drop stale
+        # copies before selecting any of them, including on shared-index layers.
+        if prefill:
+            self._pooled_entries.clear()
+        elif locations is not None:
+            for wrapper, _ in self._pooled_entries.values():
+                wrapper.invalidate_host_pages(locations)
+
+    def _pooled_entry(self, layer, rows, width, device):
+        entry = self._pooled_entries.get(layer)
+        if entry is None:
+            entry = self._build(layer, rows, 2048, 1.0, device, "decode", width)
+            self._pooled_entries[layer] = entry
+            logger.info(
+                "Pooled DSA layer=%d rows=%d cache_slots=%d preprepared=2",
+                layer, rows, self.max_pools * self.cache_slots,
+            )
+        if entry[1].numel() != rows * 2048:
+            raise RuntimeError("pooled MLA requires a fixed verify width per layer")
+        return entry
+
+    def select(self, layer, width, pool, boundary, logits, lengths, metadata):
+        from .pooled_topk import prepare
+
+        rows = logits.shape[0]
+        if not self._eligible(rows, width):
+            return None
+        kv = pool.get_key_buffer(layer)
+        wrapper, buf = self._pooled_entry(layer, rows, width, logits.device)
+        indices = buf.view(rows, 2048)
+        prepare(wrapper, kv, boundary, indices, logits, lengths, metadata)
+        self._pending[layer] = indices
+        return indices
+
+    def _run_pooled(self, q, rope, kv, indices, layer, width, scale, boundary, out):
+        from .pooled_topk import prepare
+
+        rows = q.shape[0]
+        wrapper, _ = self._pooled_entry(layer, rows, width, q.device)
+        selected = self._pending.pop(layer, None)
+        if selected is None:
+            # GLM can inherit the anchor's physical IDs. The cache and epoch
+            # remain layer-local, so only the selection may be reused.
+            prepare(wrapper, kv, boundary, indices.contiguous())
+        elif indices.data_ptr() != selected.data_ptr():
+            raise RuntimeError("DSA replaced physical indices after pooled Top-K")
+        wrapper._sm_scale = scale
+        return wrapper.run(
+            q, rope, kv[..., :512], kv[..., 512:], out=out, host_page_start=boundary
+        )
 
     def forward(
         self,
@@ -182,6 +256,25 @@ class HostBatchMLADecode:
         _env_rpp = _env_int("SGLANG_HOST_BATCH_ROWS_PER_POOL", 0)
         if _env_rpp > 0:
             rows_per_pool = max(1, min(_env_rpp, rows))
+        if self.pooled:
+            if mode == "decode" and self._eligible(rows, rows_per_pool):
+                if heads != 64 or topk != 2048 or indices.dtype != torch.int32:
+                    raise ValueError("pooled DSA requires 64 heads and int32 Top-2048")
+                return self._run_pooled(
+                    q_nope, q_pe, kv_cache, indices, layer_id, rows_per_pool,
+                    sm_scale, host_page_start, out,
+                )
+            # Warm-up and draining batches share one bounded scratch wrapper.
+            # They must never resize or advance the full batch's cache epoch.
+            if self._pending:
+                raise RuntimeError("pooled Top-K and attention batch shapes disagree")
+            mode = "prefill"
+            layer_id = -1
+            rows_per_pool = 1
+            if self._fallback_shape != rows:
+                self._entries.clear()
+                self._fallback_shape = rows
+                logger.info("Pooled DSA partial batch rows=%d uses uncached host MLA", rows)
         key = (layer_id, rows, topk, round(float(sm_scale), 8), mode, rows_per_pool)
         entry = self._entries.get(key)
         if entry is None:
@@ -197,7 +290,15 @@ class HostBatchMLADecode:
             _t0 = time.perf_counter()
         index_buf.copy_(indices.reshape(-1))
         if out is None:
-            out = torch.empty_like(q_nope)
+            _obufs = getattr(self, "_out_bufs", None)
+            if _obufs is None:
+                _obufs = {}
+                self._out_bufs = _obufs
+            _okey = (layer_id, rows, heads, q_nope.dtype, q_nope.device)
+            out = _obufs.get(_okey)
+            if out is None:
+                out = torch.empty((rows, heads, _KV_LORA_RANK), dtype=q_nope.dtype, device=q_nope.device)
+                _obufs[_okey] = out
         wrapper.run(
             q_nope,
             q_pe,

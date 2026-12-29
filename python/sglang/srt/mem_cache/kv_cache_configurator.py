@@ -1642,6 +1642,9 @@ class KVCacheConfigurator:
         elif (
             get_exec().kernel.dsa_decode_backend == "flashinfer_host_batch"
             and host_kv_enabled()
+            and not (
+                self.is_draft_worker and os.environ.get("SGLANG_HOST_BATCH_POOLED") == "1"
+            )
         ):
             # Fused host-batch decode: KV lives in pinned host DRAM and the
             # kernel's own cache slots are the device tier.

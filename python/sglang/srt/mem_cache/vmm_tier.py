@@ -56,7 +56,7 @@ class TieredArena:
     """near|far pages in one VA range; ``tensor()`` gives a CUDA view of the whole range."""
 
     def __init__(self, near_rows: int, far_rows: int, dim: int, dtype: torch.dtype,
-                 device_index: int = 0) -> None:
+                 device_index: int = 0, *, peer_gpu=None) -> None:
         self.dim = dim
         self.dtype = dtype
         self.row_bytes = dim * dtype.itemsize
@@ -76,14 +76,20 @@ class TieredArena:
         host_id = max(0, numa.value)
         # A tier size that covers the whole pool leaves no far segment; cuMemCreate
         # and cuMemMap reject a zero-byte request, so skip them entirely.
-        far = self._create(_Loc(3, host_id), far_rows) if far_rows else 0
+        remote = _Loc(3, host_id)
+        if peer_gpu is not None:
+            if peer_gpu == device_index or not torch.cuda.can_device_access_peer(device_index, peer_gpu):
+                raise RuntimeError(f"no peer access from cuda:{device_index} to cuda:{peer_gpu}")
+            torch.empty(1, device=f"cuda:{peer_gpu}")
+            remote = _Loc(1, peer_gpu)
+        far = self._create(remote, far_rows) if far_rows else 0
         self._address = self._reserve(near_rows + far_rows)
         local = _Loc(1, device_index)
         if near_rows:
             self._map(self._address, 0, near_rows, near, [(_Access(local, 3))])
         if far_rows:
             self._map(self._address, near_rows, far_rows, far,
-                      [(_Access(local, 3)), (_Access(_Loc(3, host_id), 3))])
+                      [(_Access(local, 3)), (_Access(remote, 3))])
 
     def _call(self, name, *args):
         status = getattr(self._driver, name)(*args)

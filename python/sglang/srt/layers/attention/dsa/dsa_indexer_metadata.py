@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
 
 import torch
 
@@ -98,6 +98,7 @@ class DSAIndexerMetadata(BaseIndexerMetadata):
     paged_mqa_schedule_metadata: Optional[torch.Tensor] = None
     paged_mqa_ctx_lens_2d: Optional[torch.Tensor] = None
     force_unfused_topk: bool = False
+    pooled_select: Optional[Callable] = None
 
     def get_seqlens_int32(self) -> torch.Tensor:
         return self.attn_metadata.cache_seqlens_int32
@@ -155,6 +156,19 @@ class DSAIndexerMetadata(BaseIndexerMetadata):
             seq_lens_topk = ke_offset
         else:
             seq_lens_topk = self.get_seqlens_expanded()
+        if (
+            self.pooled_select is not None
+            and not self.force_unfused_topk
+            and self.topk_transform_method == TopkTransformMethod.PAGED
+            and ks is None
+            and batch_idx_list is None
+            and topk == 2048
+            and seq_lens_topk.shape[0] == logits.shape[0]
+            == self.attn_metadata.real_page_table.shape[0]
+        ):
+            selected = self.pooled_select(logits, seq_lens_topk, self.attn_metadata)
+            if selected is not None:
+                return selected
         return self.topk_backend.topk_transform(
             logits=logits,
             lengths=seq_lens_topk,
